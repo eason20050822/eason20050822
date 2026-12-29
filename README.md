@@ -2,7 +2,9 @@
 
 人工智能专业在读，目前主要在做 **LLM Agent 系统工程** 与 **AI Infra（运行时调度、评测与可靠性）** 方向的实践。
 
-做这一系列项目的想法很直接。我想把 Agent 跑起来之后踩到的坑逐个拆开，用离线基准和本机 7B 实测看清楚它们的边界。前几个项目里，我花了不少时间处理长任务中断、研究漏查、代码回归和问数越权。最近在做工具输出压缩的评测，起点是个很小的例子，**折叠几十行重复日志省下了不少 token，也刚好删掉了定位故障需要的那一行。**
+做这一系列项目的想法很直接。我想把 Agent 跑起来之后踩到的坑逐个拆开，用离线基准和本机 7B 实测看清楚它们的边界。前几个项目里，我花了不少时间处理长任务中断、研究漏查、代码回归和问数越权。
+
+最近两个项目都和工具调用有关。一次是压缩日志，折叠几十行重复报错省下了不少 token，也刚好删掉了定位故障需要的那一行。另一次是给工具参数写了长度上限，开着约束解码，模型照样多写了一个字母。我把这两个例子分别留在了 [CutWitness][cw-demo] 和 [SchemaRelay][sr-demo] 里。
 
 <p>
   <img src="https://img.shields.io/badge/Focus-LLM_Agent_%26_AI_Infra-0f172a?style=flat-square" alt="Focus" />
@@ -15,7 +17,7 @@
 
 ## 🧩 整体架构视角
 
-五个项目里，三个应用可以各自运行。`AgentKernel-OS` 里有把[多路研究工作流][ak-research]和[只读 SQL 归因管道][ak-sql]挂到持久化内核上的例子。`CutWitness` 单独做评测，给它两份日志和一条压缩命令就能跑，不需要接入这套运行时。
+六个项目里，三个应用可以各自运行。`AgentKernel-OS` 里有把[多路研究工作流][ak-research]和[只读 SQL 归因管道][ak-sql]挂到持久化内核上的例子。另外两个工具可以单独用，`SchemaRelay` 检查调用参数和返回值的约束，`CutWitness` 检查工具输出压缩后还剩哪些证据。
 
 ```mermaid
 flowchart TB
@@ -34,11 +36,14 @@ flowchart TB
     D -.-> I
     I --> K
 
-    subgraph Eval ["评测与上下文压缩质量验证"]
+    subgraph Eval ["独立评测工具"]
         direction TB
+        M["MCP 工具声明 / JSON Schema"]
+        S["SchemaRelay<br/>跨层探针 · 语法掩码 · 字段纠错"]
         L["两份工具输出 + 同一个问题"]
-        W["CutWitness<br/>碰撞判定 · 同步删行 · 7B 补读对照"]
-        P["最小反例 · pytest / JUnit · 逐题账本"]
+        W["CutWitness<br/>压缩碰撞 · 同步删行 · 宿主补读"]
+        P["反例 · pytest / JUnit · 7B 逐题回执"]
+        M --> S --> P
         L --> W --> P
     end
 
@@ -48,8 +53,8 @@ flowchart TB
     class R,C,D app
     class I mid
     class K core
-    class W mid
-    class L,P app
+    class S,W mid
+    class M,L,P app
 ```
 
 ---
@@ -104,18 +109,29 @@ flowchart TB
 两台 worker 一共报了 40 次错，只有一次来自 1002。把重复日志折成一条加计数，次数还对，但已经看不出 1002 出过错了。我把这个例子做成了可以逐步删行的测试，41 行最后只剩 3 行。现在也能用 `check-pair` 检查自己的两份日志，导出 pytest 和 JUnit。
 
 - **压缩回归**　[v1 冻结提交 `165826c`][cw-v1] 固定了过滤器和题库。120 对答案相反的合成题里，日志分组参考实现有 70 对压完逐字节相同，首尾截断有 20 对。模型在 400 次首答里一次都没主动要求补读。
-- **本机 7B**　[v2 冻结提交 `0d65ba7`][cw-v2] 之后又跑了 476 次请求。24 对真实工具输出里，全文答对 12 对，首尾截断答对 3 对。另一个实验让宿主看到省略标记就补送一小段原文。按题目和压缩策略合计，60 组里救回 14 组，也把 5 组改错了。全对率从 35% 升到 50%，差值的 95% 置信区间为 −3.3 到 +33.3 个百分点，我还没法断言默认补读总能带来收益。
+- **本机 7B**　[v2 冻结提交 `0d65ba7`][cw-v2] 之后又跑了 476 次请求。24 对真实工具输出里，全文答对 12 对，首尾截断答对 3 对。另一个实验让宿主看到省略标记就补送一小段原文。首屏严格碰撞的 15 组里救回了 7 组。按题目和压缩策略合计，全部 60 组里救回 14 组，也把 5 组改错了。全对率从 35% 升到 50%，差值的 95% 置信区间为 −3.3 到 +33.3 个百分点，我还没法断言默认补读总能带来收益。
+
+---
+
+### 6. [SchemaRelay][sr] — MCP 工具契约与结构化解码诊断
+> **[跨层追踪][sr-demo]** · **[语法前缀][sr-mask]** · **[四臂修复对照][sr-lab]** · **[断网单文件 HTML][sr-offline]** · [实测报告][sr-bench]
+
+两个字段都写了最多 4 个字符。试着填 `abcde`，只限制长度的 alias 在第五个字母就被挡住了，同时要求小写字母的 code 反而把五个字母都放了过去。我把入参和返回值拆成两条路径，逐层检查哪一步开始放行。现在也可以用 `scan-mcp` 一次检查整个服务的工具声明。
+
+- **从生成结果追到语法**　[v1 冻结提交 `2688446`][sr-v1] 固定了 60 份声明和 240 个探针。本机 llama.cpp 有 18 次生成值违反原约束。另有 101 次模型把非法目标改成了合法值。我取出同一构建生成的语法，分别用整串 BPE 和逐字符分词重放，101 个目标在这两条路径上都被拦住了。
+- **本机 7B 字段纠错**　[v2 冻结提交 `dfe362a`][sr-v2] 后跑了 30 道边界题。盲重试和字段纠错都触发了 11 次，最终合规且参数正确的分别有 17 题和 20 题。字段组多答对 3 题，但差值的 95% 区间是 −3.3 到 +23.3 个百分点。两边各有单独答对的例子。
 
 ---
 
 ## 🔍 推荐直接点开的几个有意思的现场
 
-如果时间不多，按你最关心的方向挑一条点开，1~2 分钟就能看到核心细节：
+这里选了几次我自己排查时反复看过的运行记录。
 
 - **偏 AI Infra / 分布式运行时**：看 [AgentKernel 真实 7B 强杀续传][ak-replay] 对比重启前后的请求记录，再去 [时间旅行分叉页][ak-fork] 从检查点切出 Branch B 看增量费用，对应核心实现在 [`durable.py`][ak-code]。
 - **偏 Coding Agent / 工具协议**：打开 [RepoPilot 案例 034][rp-demo] 回放一次“改坏旧测试 → 自动回滚 → 补全双检查通过”，再看 [7B 回归案例 051][rp-051] 为什么三个修好目标 Bug 的补丁全被拦下，验证回滚逻辑见 [`nodes.py`][rp-code]。
 - **偏大模型应用 / RAG / B 端问数**：先看 [DeepResearch 二跳消融 H01][dr-hop] 对比原题重搜和定向补查，再点开 [DataOps 华东净 GMV 归因][do-demo] 看「净额拆解」，或去 [7B 问数实测][do-replay] 翻翻真实的失败改写。
 - **偏评测 / 上下文工程**　我会把 [补读后找回分片 6840 的错误][cw-win] 和 [补读后认错同名文件][cw-loss] 放在一起看。两边都是同一个 7B、同一套检索规则，点开就能对照它实际读到了哪几行。
+- **偏推理 / 结构化解码**　[同一个长度边界][sr-mask]，切换分词后可以看到被挡住的是 `e` 还是 `de`。再看 [hard-25][sr-win] 里字段提示怎么帮模型修好嵌套参数，和 [hard-05][sr-loss] 里只说一句“请重试”反而答对的那次。
 
 ---
 
@@ -164,3 +180,14 @@ flowchart TB
 [cw-v1]: https://github.com/eason20050822/cutwitness/commit/165826c4c4d3b3dc556f76e969f1eb607fbc749b
 [cw-v2]: https://github.com/eason20050822/cutwitness/commit/0d65ba783f9c17d75d589cfb7661619e3401a235
 [cw-bench]: https://github.com/eason20050822/cutwitness/blob/main/docs/BENCHMARK_REPORT.md#study-v2
+
+[sr]: https://github.com/eason20050822/schemarelay
+[sr-demo]: https://eason20050822.github.io/schemarelay/#/trace/pattern-01/request/live/2/decoder
+[sr-offline]: https://eason20050822.github.io/schemarelay/SchemaRelay.html
+[sr-mask]: https://eason20050822.github.io/schemarelay/#/matrix/v2/length-01/3
+[sr-lab]: https://eason20050822.github.io/schemarelay/#/lab/v2
+[sr-win]: https://eason20050822.github.io/schemarelay/#/lab/v2/hard-25
+[sr-loss]: https://eason20050822.github.io/schemarelay/#/lab/v2/hard-05
+[sr-v1]: https://github.com/eason20050822/schemarelay/commit/2688446c081e9c33164d55236ebb8f50d684483d
+[sr-v2]: https://github.com/eason20050822/schemarelay/commit/dfe362af35950817718d50424058963cb14abe67
+[sr-bench]: https://github.com/eason20050822/schemarelay/blob/main/docs/BENCHMARK_REPORT.md#study-v2
